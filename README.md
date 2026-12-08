@@ -1,6 +1,6 @@
 # Plex 服务器工具箱
 
-一个中文交互式 Bash 脚本，主要适配 **Debian 12/13、amd64 / arm64 / ARM 32 位**。其它 Linux 发行版不会被版本检查阻断，但依赖自动安装使用 `apt-get`；无 apt 的系统需自行准备依赖。ttyd 和 SSH 管理需要 systemd，BBR 需要宿主机内核支持与修改 sysctl 的权限。
+一个中文交互式 Bash 脚本，主要适配 **Debian 12/13、amd64 / arm64 / ARM 32 位**。其它 Linux 发行版不会被版本检查阻断，但依赖自动安装使用 `apt-get`；无 apt 的系统需自行准备依赖。ttyd、SSH 管理和 Docker 全局资源限制需要 systemd（后者还要求 cgroup v2 和 systemd cgroup 驱动），BBR 需要宿主机内核支持与修改 sysctl 的权限。
 
 ## 使用
 
@@ -20,13 +20,14 @@ curl -fSL https://raw.githubusercontent.com/svlic/plex/main/plex.sh -o plex.sh &
 3. GitHub 安装/配置 ttyd（Web 终端）
 4. 开启 BBR + fq
 5. 修改 SSH 端口并生效
+6. 限制 Docker 全局资源（CPU/内存）
 0. 退出
 ```
 
 也可以直接进入某项功能，参数依然交互输入：
 
 ```bash
-sudo bash plex.sh usque  # docker / usque / ttyd / bbr / ssh
+sudo bash plex.sh usque  # docker / usque / ttyd / bbr / ssh / limit
 bash plex.sh --help
 ```
 
@@ -95,6 +96,16 @@ ssh -N -L 7681:127.0.0.1:7681 用户名@服务器地址
 - 非标准 Include 中仍有旧 Port、显式带旧端口的 ListenAddress 等冲突会导致检查失败并回滚，而不是报告虚假的成功。自定义 SSH 服务命令行端口覆盖、非标准 socket 名称及复杂 systemd 覆盖不保证兼容，需手工检查。
 - **不自动修改防火墙、安全组、SELinux 或 SSH 认证方式。** 请先放行新 TCP 端口，保留当前 SSH 会话与控制台救援入口，另开连接确认成功后再关闭旧会话。
 
+### 6. Docker 全局资源限制
+
+把 Docker 守护进程和它启动的全部容器放进同一个 systemd slice，用 `CPUQuota` 和 `MemoryMax` 限制它们的合计占用；不是给每个容器分别设置默认限额。
+
+- 交互输入 CPU 核数（最多两位小数）和内存上限（MiB，可写 `2G`）。默认按本机资源减去 0.5 核 CPU、512 MiB 内存，内存特别小时至少保留一半。
+- 需要 systemd、cgroup v2 和 systemd cgroup 驱动；Debian 12/13 默认满足。不满足时直接报错，不修改配置。
+- 写入 `/etc/systemd/system/docker.slice`、`/etc/systemd/system/docker.service.d/99-plex-limits.conf`，并在 `/etc/docker/daemon.json` 中合并 `"cgroup-parent": "docker.slice"`，保留该文件的其它键和权限。
+- 应用会重启 Docker，正在运行的容器会被停止，带重启策略的容器会自动恢复；若启用了 `live-restore`，已有容器不会重启，需要手动重启才能进入新的 cgroup。修改前备份到 `/var/backups/plex/docker-limits-时间戳-进程号/`；重启或校验失败时恢复原文件并再次重启 Docker。
+- 上限覆盖守护进程、构建过程和全部容器；单容器仍可用 `--cpus`、`--memory` 设置更小的限制。内存上限包含页缓存，达到上限时内核会回收缓存，极端情况下会终止容器进程。
+
 ## 验证
 
 测试仅在临时 Docker 容器中运行，不挂载宿主机 Docker socket，也不改宿主机 SSH/sysctl：
@@ -106,4 +117,4 @@ docker build --build-arg DEBIAN_VERSION=13 -t plex-test:13 -f tests/Dockerfile .
 docker run --rm -v "$PWD:/src:ro" plex-test:13
 ```
 
-覆盖 ShellCheck、输入校验、真实 sshd 端口切换及失败回滚、socket 配置生成、GitHub ttyd 下载与校验、真实 HTTP 认证与重配置、BBR 权限失败、Docker 编排和旧容器恢复。容器中 systemctl、sysctl 和 Docker 控制面使用替身，因此不等同于完整虚拟机中的 systemd/socket、BBR 内核或 WARP 出口验证。全新 Docker 官方安装也需在可丢弃的 VM 中验证，避免改变已有 Docker 环境。
+覆盖 ShellCheck、输入校验、真实 sshd 端口切换及失败回滚、socket 配置生成、GitHub ttyd 下载与校验、真实 HTTP 认证与重配置、BBR 权限失败、Docker 编排和旧容器恢复、Docker 全局限制的默认值、`daemon.json` 合并、非法输入拒绝和重启失败回滚。容器中 systemctl、sysctl 和 Docker 控制面使用替身，因此不等同于完整虚拟机中的 systemd/socket、BBR 内核、cgroup 限额实际生效或 WARP 出口验证。全新 Docker 官方安装也需在可丢弃的 VM 中验证，避免改变已有 Docker 环境。

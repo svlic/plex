@@ -13,6 +13,44 @@ confirm() {
 }
 
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+valid_cpu() { [[ "$1" =~ ^[0-9]{1,6}(\.[0-9]{1,2})?$ ]] && awk -v v="$1" -v max="$2" 'BEGIN { exit !(v + 0 > 0 && v + 0 <= max + 0) }'; }
+parse_mib() {
+    local value=${1,,} number
+    case $value in
+        *g)
+            number=${value%g}
+            [[ $number =~ ^[0-9]{1,6}$ ]] || return 1
+            printf '%d' $((10#$number * 1024))
+            ;;
+        *m)
+            number=${value%m}
+            [[ $number =~ ^[0-9]{1,9}$ ]] || return 1
+            printf '%d' $((10#$number))
+            ;;
+        *)
+            [[ $value =~ ^[0-9]{1,9}$ ]] || return 1
+            printf '%d' $((10#$value))
+            ;;
+    esac
+}
+timespan_us() {
+    awk -v v="$1" 'BEGIN {
+        if (v == "infinity") { print 0; exit }
+        n = split(v, part, " ")
+        total = 0
+        for (i = 1; i <= n; i++) {
+            p = part[i]
+            if (p ~ /^[0-9.]+d$/) { sub(/d$/, "", p); total += p * 86400 }
+            else if (p ~ /^[0-9.]+h$/) { sub(/h$/, "", p); total += p * 3600 }
+            else if (p ~ /^[0-9.]+min$/) { sub(/min$/, "", p); total += p * 60 }
+            else if (p ~ /^[0-9.]+ms$/) { sub(/ms$/, "", p); total += p / 1000 }
+            else if (p ~ /^[0-9.]+us$/) { sub(/us$/, "", p); total += p / 1000000 }
+            else if (p ~ /^[0-9.]+s$/) { sub(/s$/, "", p); total += p }
+            else { print 0; exit }
+        }
+        printf "%.0f", total * 1000000
+    }'
+}
 ask_port() {
     local input
     while true; do
@@ -93,6 +131,122 @@ install_docker() {
     fi
     docker version
     info 'Docker 安装完成。未将任何用户加入具有 root 等价权限的 docker 组。'
+}
+
+limit_docker() {
+    require_systemd
+    require_docker
+    ensure_tools python3:python3
+    [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]] || die 'Docker 全局内存限制需要 cgroup v2；当前系统不满足。'
+    [[ $(docker info --format '{{.CgroupDriver}}') == systemd ]] || die '当前 Docker 未使用 systemd cgroup 驱动，无法用 systemd slice 限制全部容器。'
+    local cpu_total mem_total cpu_default mem_default cpu_input mem_input cpu mem cpu_percent cpu_us
+    local slice=/etc/systemd/system/docker.slice
+    local dropin=/etc/systemd/system/docker.service.d/99-plex-limits.conf
+    local daemon_json=/etc/docker/daemon.json
+    local backup slice_had=0 dropin_had=0 daemon_had=0
+    cpu_total=$(nproc)
+    mem_total=$(awk '/^MemTotal:/ {printf "%d", $2 / 1024}' /proc/meminfo)
+    cpu_default=$(awk -v t="$cpu_total" 'BEGIN { d = t - 0.5; if (d < 0.5) d = 0.5; printf "%g", d }')
+    mem_default=$(awk -v t="$mem_total" 'BEGIN { d = t - 512; if (d < t / 2) d = int(t / 2); if (d < 1) d = 1; printf "%d", d }')
+    info "本机资源：$cpu_total 核 CPU，$mem_total MiB 内存。"
+    info '默认给宿主机保留 0.5 核 CPU 和 512 MiB 内存；内存特别小时至少保留一半。'
+    while true; do
+        read -r -p "Docker CPU 上限（核，可输入小数）[$cpu_default]: " cpu_input || die '输入已结束。'
+        cpu_input=${cpu_input:-$cpu_default}
+        if valid_cpu "$cpu_input" "$cpu_total"; then cpu=$cpu_input; break; fi
+        info "CPU 上限必须大于 0 且不超过本机 $cpu_total 核。"
+    done
+    while true; do
+        read -r -p "Docker 内存上限（MiB，可写 2G）[$mem_default]: " mem_input || die '输入已结束。'
+        mem_input=${mem_input:-$mem_default}
+        if mem=$(parse_mib "$mem_input") && ((mem > 0 && mem <= mem_total)); then break; fi
+        info "内存上限必须大于 0 且不超过本机 $mem_total MiB。"
+    done
+    cpu_percent=$(awk -v c="$cpu" 'BEGIN { printf "%.0f", c * 100 }')
+    cpu=$(awk -v c="$cpu" 'BEGIN { printf "%g", c }')
+    info "Docker 守护进程和全部容器将共享上限：$cpu 核 CPU、$mem MiB 内存。"
+    info '应用会重启 Docker；未使用 live-restore 时，容器会被停止，带重启策略的容器会自动恢复。'
+    if [[ $(docker info --format '{{.LiveRestoreEnabled}}') == true ]]; then
+        info '注意：已启用 live-restore，现有容器不会随 Docker 重启；请手动重启它们才能进入新的 cgroup。'
+    fi
+    ((mem >= 512)) || info '提示：内存上限低于 512 MiB，Docker 或容器可能因内存不足而无法启动。'
+    if [[ -e $slice ]] && ! grep -q 'Managed by plex.sh' "$slice"; then
+        confirm '存在不由本脚本管理的 docker.slice，覆盖它？' || return 0
+    fi
+    if [[ -s $daemon_json ]] && ! python3 -c 'import json,sys; sys.exit(0 if isinstance(json.load(open(sys.argv[1])), dict) else 1)' "$daemon_json" 2>/dev/null; then
+        die "现有 $daemon_json 不是有效的 JSON 对象，未做修改。"
+    fi
+    confirm '确认应用并重启 Docker？' || return 0
+    backup="/var/backups/plex/docker-limits-$(date +%Y%m%d-%H%M%S)-$$"
+    install -d -m 700 "$backup"
+    if [[ -e $daemon_json ]]; then daemon_had=1; cp -pL "$daemon_json" "$backup/daemon.json"; fi
+    if [[ -e $slice ]]; then slice_had=1; cp -pL "$slice" "$backup/docker.slice"; fi
+    if [[ -e $dropin ]]; then dropin_had=1; cp -pL "$dropin" "$backup/plex-limits.conf"; fi
+    [[ -d /etc/docker ]] || install -d -m 755 /etc/docker
+    [[ -d /etc/systemd/system/docker.service.d ]] || install -d -m 755 /etc/systemd/system/docker.service.d
+    python3 - "$daemon_json" <<'PY'
+import json, os, sys
+path = os.path.realpath(sys.argv[1])
+data = {}
+mode = 0o644
+if os.path.exists(path):
+    mode = os.stat(path).st_mode & 0o777
+    if os.path.getsize(path):
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    if not isinstance(data, dict):
+        raise SystemExit(path + ' 必须是 JSON 对象')
+data['cgroup-parent'] = 'docker.slice'
+tmp = path + '.plex.tmp'
+with open(tmp, 'w', encoding='utf-8') as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write('\n')
+os.chmod(tmp, mode)
+os.replace(tmp, path)
+PY
+    cat > "$slice" <<EOF
+# Managed by plex.sh
+[Unit]
+Description=Docker global resource limits
+
+[Slice]
+CPUQuota=${cpu_percent}%
+MemoryMax=${mem}M
+EOF
+    chmod 644 "$slice"
+    cat > "$dropin" <<'EOF'
+# Managed by plex.sh
+[Service]
+Slice=docker.slice
+EOF
+    chmod 644 "$dropin"
+    # Invoked by the ERR trap, not by a direct call.
+    # shellcheck disable=SC2317
+    rollback_limits() {
+        local rc=$?
+        trap - ERR
+        if ((daemon_had)); then cp -p "$backup/daemon.json" "$daemon_json"; else rm -f "$daemon_json"; fi
+        if ((slice_had)); then cp -p "$backup/docker.slice" "$slice"; else rm -f "$slice"; fi
+        if ((dropin_had)); then cp -p "$backup/plex-limits.conf" "$dropin"; else rm -f "$dropin"; fi
+        systemctl daemon-reload || true
+        systemctl restart docker || true
+        printf 'Docker 资源限制应用失败，已尝试恢复原配置。备份：%s\n' "$backup" >&2
+        exit "$rc"
+    }
+    trap rollback_limits ERR
+    systemctl daemon-reload
+    systemctl restart docker
+    sleep 2
+    docker info >/dev/null
+    [[ "$(systemctl show -p Slice --value docker.service)" == docker.slice ]]
+    cpu_us=$(timespan_us "$(systemctl show -p CPUQuotaPerSecUSec --value docker.slice)")
+    [[ $cpu_us == "$((cpu_percent * 10000))" ]]
+    [[ "$(systemctl show -p MemoryMax --value docker.slice)" == "$((mem * 1048576))" ]]
+    trap 'printf "执行失败（第 %s 行）。\n" "$LINENO" >&2' ERR
+    info "Docker 全局上限已生效：$cpu 核 CPU（$cpu_percent%）、$mem MiB 内存。"
+    info "配置文件：$slice、$dropin、$daemon_json；修改前备份：$backup"
+    info '该上限覆盖 Docker 守护进程、构建过程和全部容器；单容器仍可设置更小的 --cpus/--memory。'
+    info '内存上限包含页缓存，达到上限时内核会回收缓存，极端情况下会终止容器进程。'
 }
 
 install_usque() {
@@ -346,13 +500,14 @@ run_action() (
         3|ttyd) install_ttyd ;;
         4|bbr) enable_bbr ;;
         5|ssh) change_ssh_port ;;
+        6|limit) limit_docker ;;
         *) die '未知功能。' ;;
     esac
 )
 
 main() {
     if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-        printf '用法：bash plex.sh [docker|usque|ttyd|bbr|ssh]\n不指定参数时显示中文菜单；所有配置均交互输入。\n'
+        printf '用法：bash plex.sh [docker|usque|ttyd|bbr|ssh|limit]\n不指定参数时显示中文菜单；所有配置均交互输入。\n'
         return
     fi
     [[ $(uname -s) == Linux ]] || die '仅支持 Linux。'
@@ -367,11 +522,11 @@ main() {
     if (($#)); then run_action "$1"; return; fi
     local choice rc
     while true; do
-        printf '\n=== Plex 服务器工具箱 ===\n1. 安装 Docker（官方脚本）\n2. Docker 安装/配置 usque（SOCKS5）\n3. GitHub 安装/配置 ttyd（Web 终端）\n4. 开启 BBR + fq\n5. 修改 SSH 端口并生效\n0. 退出\n'
-        read -r -p '请选择 [0-5]: ' choice || return 0
+        printf '\n=== Plex 服务器工具箱 ===\n1. 安装 Docker（官方脚本）\n2. Docker 安装/配置 usque（SOCKS5）\n3. GitHub 安装/配置 ttyd（Web 终端）\n4. 开启 BBR + fq\n5. 修改 SSH 端口并生效\n6. 限制 Docker 全局资源（CPU/内存）\n0. 退出\n'
+        read -r -p '请选择 [0-6]: ' choice || return 0
         case "$choice" in
             0) return 0 ;;
-            [1-5])
+            [1-6])
                 # Do not put run_action in an if/||: that disables errexit inside functions.
                 set +e
                 run_action "$choice"
