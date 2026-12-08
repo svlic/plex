@@ -43,7 +43,7 @@ bash plex.sh --help
 使用 [Diniboy1123/usque](https://github.com/Diniboy1123/usque) 最新稳定 Release 的源码及其官方 Dockerfile，在本机构建 `plex-usque:<版本>` 镜像。不依赖未经核实的第三方镜像；首次构建需要网络和一定的磁盘、内存，ARM 平台由官方 Dockerfile 的基础镜像支持情况决定。
 
 - 需要先安装并启动 Docker。
-- 自动注册 WARP，配置持久保存在 `/var/lib/plex/usque/config.json`（root-only）。注册失败不启动代理。
+- 首次注册 WARP 时会交互询问是否接受 Cloudflare 服务条款，输入 `y` 同意后继续；拒绝或输入结束则不启动代理。配置持久保存在 `/var/lib/plex/usque/config.json`（root-only），已有配置时跳过注册。
 - 使用 SOCKS5 用户名/密码认证，容器名称 `plex-usque`，配置只读挂载，重启策略 `unless-stopped`。
 - **自定义端口是宿主机端口**：例如输入 `21080`，Docker 将宿主机 `21080` 的 TCP/UDP 映射至容器内固定的 `1080`。客户端连接 `服务器地址:21080`（远程访问需选择监听 `0.0.0.0`）。
 - **代理流量出口走 WARP**：客户端 → 宿主机自定义端口 → 容器 usque SOCKS5 → WARP 隧道 → 目标网站。不修改宿主机默认路由，不接管未使用 SOCKS5 的其它流量。

@@ -176,6 +176,11 @@ elif a[0] == 'rm':
     containers.pop(a[-1], None)
 elif a[0] == 'run':
     if '--rm' in a:
+        # Docker closes container stdin unless -i is supplied; usque asks for consent.
+        response = sys.stdin.readline().strip() if '-i' in a else ''
+        if response != 'y':
+            print('registration declined or stdin unavailable', file=sys.stderr)
+            sys.exit(1)
         pathlib.Path('/var/lib/plex/usque/config.json').write_text('{"test_registration": true}')
     else:
         if pathlib.Path('/tmp/fail-docker').exists(): sys.exit(1)
@@ -187,7 +192,16 @@ PY
 chmod +x /usr/local/bin/docker
 bash plex.sh docker > "$WORK/docker-existing"
 grep -q '未重复安装' "$WORK/docker-existing"
-printf 'proxy\nproxy-password\nproxy-password\n21080\nn\n' | bash plex.sh usque
+# Refusing the terms must not create a config or start a proxy.
+if printf 'proxy\nproxy-password\nproxy-password\n21080\nn\nn\n' | bash plex.sh usque; then
+    echo 'expected registration refusal'; exit 1
+fi
+[[ ! -e /var/lib/plex/usque/config.json ]]
+python3 - <<'PY'
+import json
+assert 'plex-usque' not in json.load(open('/tmp/docker-state.json'))
+PY
+printf 'proxy\nproxy-password\nproxy-password\n21080\nn\ny\n' | bash plex.sh usque
 cp /tmp/docker-state.json "$WORK/docker-before"
 cp /var/lib/plex/usque/config.json "$WORK/warp-before"
 python3 - <<'PY'

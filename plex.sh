@@ -122,7 +122,7 @@ install_usque() {
     docker build --pull -t "$image" "$TMP/source"
     install -d -m 700 /var/lib/plex/usque
     if [[ ! -s /var/lib/plex/usque/config.json ]]; then
-        docker run --rm -v /var/lib/plex/usque:/config "$image" -c /config/config.json register
+        docker run --rm -i -v /var/lib/plex/usque:/config "$image" -c /config/config.json register
         [[ -s /var/lib/plex/usque/config.json ]] || die 'WARP 注册未生成配置，请检查网络或稍后重试。'
     fi
     chmod 600 /var/lib/plex/usque/config.json
